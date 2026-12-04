@@ -795,6 +795,109 @@ async function extractVqq(url) {
   };
 }
 
+/* ---- 爱奇艺：vid→tvid 转换（页面 JS 算法）+ tmts 签名接口（参考 yt-dlp iqiyi.py，本机对拍 A00000） ---- */
+/** URL 里的 vid（36进制）与魔数逐位 XOR 得 tvid（LSB 对齐；小于90万则 100*(i+90万)） */
+function iqTvid(vid) {
+  const r = (0x75706971676c).toString(2).split("").reverse(); // LSB-first
+  const o = parseInt(vid, 36).toString(2).split("").reverse();
+  const n = [];
+  for (let i = 0; i < Math.max(o.length, r.length); i++) {
+    const t = o[i] ? parseInt(o[i], 10) : 0;
+    const a = r[i] ? parseInt(r[i], 10) : 0;
+    n.push(String(t ^ a));
+  }
+  let v = parseInt(n.reverse().join(""), 2);
+  if (v < 9e5) v = 100 * (v + 9e5);
+  return v;
+}
+
+async function extractIqiyi(url) {
+  const m = url.match(/iqiyi\.com\/[vowp]_([0-9a-z]+)\.html/);
+  if (!m) throw new Error("爱奇艺链接需为 /v_xxx.html 格式");
+  const vid = m[1];
+  const tvid = iqTvid(vid);
+  const tm = Date.now();
+  const sc = md5Hex(`${tm}d5fb4bd9d50c4be6948c97edd7254b0e${tvid}`);
+  const api =
+    `http://cache.m.iqiyi.com/jp/tmts/${tvid}/${vid}/` +
+    `?tvid=${tvid}&vid=${vid}&src=76f90cbd92f94a2e925d83e8ccd22cb7&sc=${sc}&t=${tm}`;
+  let r;
+  try {
+    r = await fetch(api, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
+        Referer: "https://m.iqiyi.com/",
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch {
+    throw new Error("iqiyi=net");
+  }
+  if (!r.ok) throw new Error(`iqiyi=http${r.status}`);
+  const text = await r.text();
+  const jm = text.match(/\{[\s\S]*\}/);
+  if (!jm) throw new Error("iqiyi=nojson");
+  let j;
+  try {
+    j = JSON.parse(jm[0]);
+  } catch {
+    throw new Error("iqiyi=badjson");
+  }
+  if (j.code !== "A00000") throw new Error(`iqiyi=${j.code}`);
+  const data = j.data || {};
+  const vidl = data.vidl || [];
+  const hOf = (s) => parseInt(String(s?.screenSize || "").split("x")[1], 10) || 0;
+  const best = [...vidl].sort((a, b) => hOf(b) - hOf(a))[0];
+  const stream = best && (best.m3u || best.m3utx);
+  if (!stream) throw new Error("iqiyi=nostream");
+  // 标题/封面从移动页拿（SSR），失败不阻断（tmts 已有流与��长）
+  let title = null;
+  let thumbnail = null;
+  try {
+    const pg = await fetch(`https://m.iqiyi.com/v_${vid}.html`, {
+      headers: { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 Version/16.0 Mobile/15E148 Safari/604.1" },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (pg.ok) {
+      const html = await pg.text();
+      const vn = html.match(/"videoName"\s*:\s*"([^"]{2,120})"/);
+      if (vn) title = vn[1];
+      else {
+        const tm2 = html.match(/<title[^>]*>([^<]+)/i);
+        if (tm2) title = tm2[1].split(/[-|–]/)[0].trim() || null;
+      }
+      const norm = html.replace(/\\u002F/g, "/");
+      const im =
+        norm.match(/https?:\/\/pic\d+\.iqiyipic\.com\/[^"'\\\s]+?\.(?:jpg|jpeg|png)/i) ||
+        html.match(/og:image["']\s+content=["']([^"']+)/i);
+      if (im) thumbnail = im[1] || im[0];
+    }
+  } catch {
+    /* 标题拿不到就 null */
+  }
+  const height = hOf(best);
+  return {
+    source: "iqiyi.com",
+    title,
+    author: null,
+    duration: data.duration ? Math.round(data.duration) : null,
+    views: null,
+    likes: null,
+    danmaku: null,
+    thumbnail,
+    qualities: (() => {
+      const seen = new Set();
+      return vidl
+        .filter((s) => hOf(s) > 0 && !seen.has(hOf(s)) && seen.add(hOf(s)))
+        .map((s) => ({ qn: hOf(s), label: `${hOf(s)}P` }))
+        .sort((a, b) => b.qn - a.qn);
+    })(),
+    quality: height ? `${height}P` : "MP4",
+    stream_url: stream,
+    page_url: url,
+  };
+}
+
 /**
  * 非 B 站通用解析：og 页面元数据 → Loader.to → ParseDock。
  * og 拿到流直接返回（SSR 站）；SPA 站 og 缺流/失败时用兜底换出口（优酷/YouTube/抖音等）。
@@ -802,6 +905,7 @@ async function extractVqq(url) {
 async function extract(url) {
   if (parseBvid(url)) return extractBili(url);
   if (/v\.qq\.com\//.test(url)) return extractVqq(url); // 腾讯走专用签名接口
+  if (/iqiyi\.com\//.test(url)) return extractIqiyi(url); // 爱奇艺走 tmts 签名接口
   let og = null;
   let ogErr = null;
   try {
@@ -867,7 +971,9 @@ export default {
       const okHost =
         u &&
         (u.protocol === "https:" || u.protocol === "http:") &&
-        (u.hostname.endsWith(".hdslb.com") || u.hostname.endsWith(".bilibili.com"));
+        (u.hostname.endsWith(".hdslb.com") ||
+          u.hostname.endsWith(".bilibili.com") ||
+          u.hostname.endsWith(".iqiyipic.com"));
       if (!okHost) return new Response("Bad Image URL", { status: 400 });
       try {
         const r = await fetch(u.toString(), {
@@ -903,7 +1009,11 @@ export default {
           const th = info.thumbnail.startsWith("//") ? `https:${info.thumbnail}` : info.thumbnail;
           try {
             const tu = new URL(th);
-            if (tu.hostname.endsWith(".hdslb.com") || tu.hostname.endsWith(".bilibili.com")) {
+            if (
+              tu.hostname.endsWith(".hdslb.com") ||
+              tu.hostname.endsWith(".bilibili.com") ||
+              tu.hostname.endsWith(".iqiyipic.com")
+            ) {
               info.thumbnail = `/api/img?url=${encodeURIComponent(th)}`;
             } else {
               info.thumbnail = th;
